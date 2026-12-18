@@ -1,0 +1,148 @@
+import streamlit as st
+from docx_parser import parse_docx, check_citation_consistency, create_annotated_docx
+from checker import check_references_batch
+
+MAX_REFERENCES = 100  # チェック可能な最大文献数
+CHUNK_SIZE = 15       # 1回のAI送信あたりの分割件数（精度・安定性確保のため）
+
+st.set_page_config(page_title="引用文献チェッカー（医療安全管理学系）", layout="wide")
+
+# --- 簡易パスワード認証（SecretsにAPP_PASSWORDが設定されている場合のみ有効） ---
+app_password = st.secrets.get("APP_PASSWORD", "")
+if app_password:
+    if not st.session_state.get("authenticated", False):
+        st.title("修士論文・研究計画書 引用文献チェッカー")
+        pwd = st.text_input("学内共通パスワードを入力してください", type="password")
+        if st.button("ログイン", type="primary"):
+            if pwd == app_password:
+                st.session_state["authenticated"] = True
+                st.rerun()
+            else:
+                st.error("パスワードが正しくありません。")
+        st.stop()
+
+st.title("修士論文・研究計画書 引用文献チェッカー")
+st.caption(f"対象：医療安全管理学系 記載要領準拠（1回あたり最大{MAX_REFERENCES}件までチェック可能）")
+
+# サーバー側（Secrets）のAPIキーを取得
+default_api_key = st.secrets.get("GEMINI_API_KEY", "")
+
+# サイドバー設定
+with st.sidebar:
+    st.header("設定")
+    if default_api_key:
+        st.success("共通APIキーが設定されています")
+        custom_key = st.text_input(
+            "【任意】自分のAPIキーを使う場合",
+            type="password",
+            help="混雑等でエラーが出る場合のみ、ご自身のGemini APIキーを入力してください。",
+        )
+        api_key = custom_key.strip() if custom_key.strip() else default_api_key
+    else:
+        api_key = st.text_input("Gemini APIキー", type="password")
+
+    model_name = st.text_input(
+        "使用モデル",
+        value="gemini-3.5-flash-lite",
+        help="Google AI Studioで利用可能なモデル名を指定します。",
+    )
+
+uploaded_file = st.file_uploader("Wordファイル（.docx）をアップロードしてください", type=["docx"])
+
+if uploaded_file is not None:
+    file_bytes = uploaded_file.read()
+    parsed = parse_docx(file_bytes)
+
+    if not parsed["ref_section_found"]:
+        st.error("「文献」「引用文献」「参考文献」の見出しがDOCX内に見つかりませんでした。見出し行を確認してください。")
+    elif not parsed["references"]:
+        st.warning("文献見出しは見つかりましたが、番号付き（1) など）の文献項目が抽出できませんでした。")
+    else:
+        all_refs = parsed["references"]
+        st.success(f"文献リストを **{len(all_refs)}件** 抽出しました（本文中の上付き引用検出数: {len(parsed['body_citations'])}箇所）。")
+
+        # 最大100件の上限チェック
+        if len(all_refs) > MAX_REFERENCES:
+            st.warning(
+                f"抽出された文献が {len(all_refs)}件 あります。"
+                f"フォーマットチェックは先頭 **{MAX_REFERENCES}件** までが対象となります。"
+            )
+            target_refs = all_refs[:MAX_REFERENCES]
+        else:
+            target_refs = all_refs
+
+        # 1. 本文と文献リストの突合チェック（全件対象）
+        st.subheader("1. 本文中の引用と文献リストの整合性チェック")
+        consistency_warnings = check_citation_consistency(parsed["body_citations"], all_refs)
+        if not consistency_warnings:
+            st.info("本文中の上付き引用番号と文献リストの連番・引用順に問題は検出されませんでした。")
+        else:
+            for w in consistency_warnings:
+                st.warning(w)
+
+        # 2. AIによる記載要領チェック（最大100件対象）
+        st.subheader(f"2. 記載要領フォーマットチェック（対象: {len(target_refs)}件）")
+        if st.button("フォーマットチェックを実行する", type="primary", disabled=not api_key):
+            all_results = []
+            progress_bar = st.progress(0)
+            status_text = st.empty()
+
+            chunks = [target_refs[i:i + CHUNK_SIZE] for i in range(0, len(target_refs), CHUNK_SIZE)]
+            for idx, chunk in enumerate(chunks):
+                processed = min((idx + 1) * CHUNK_SIZE, len(target_refs))
+                status_text.text(f"チェック中... ({processed} / {len(target_refs)} 件)")
+                try:
+                    res = check_references_batch(api_key, chunk, model_name=model_name)
+                    all_results.extend(res)
+                except Exception as e:
+                    st.error(f"バッチ {idx + 1} の処理中にエラーが発生しました: {e}")
+                    break
+                progress_bar.progress((idx + 1) / len(chunks))
+
+            status_text.text("チェック完了！")
+            st.session_state["check_results"] = all_results
+            st.session_state["parsed_refs"] = target_refs
+            st.session_state["file_bytes"] = file_bytes
+            st.session_state["file_name"] = uploaded_file.name
+
+# 結果の表示
+if "check_results" in st.session_state:
+    results = st.session_state["check_results"]
+    refs_map = {r["number"]: r for r in st.session_state["parsed_refs"]}
+    results_map = {r["number"]: r for r in results}
+
+    ng_count = sum(1 for r in results if r["status"] == "要修正")
+    ok_count = len(results) - ng_count
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric("チェック総数", f"{len(results)}件")
+    col2.metric("OK", f"{ok_count}件")
+    col3.metric("要修正", f"{ng_count}件")
+
+    annotated_bytes = create_annotated_docx(
+        st.session_state["file_bytes"],
+        st.session_state["parsed_refs"],
+        results_map,
+    )
+    st.download_button(
+        label="指摘・修正案を追記した確認用Wordファイル（.docx）をダウンロード",
+        data=annotated_bytes,
+        file_name=f"checked_{st.session_state['file_name']}",
+        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+
+    only_ng = st.checkbox("「要修正」の文献のみ表示する", value=True)
+    for r in results:
+        if only_ng and r["status"] == "OK":
+            continue
+        num = r["number"]
+        orig = refs_map.get(num, {}).get("marked_text", "")
+        badge = "🟢 OK" if r["status"] == "OK" else "🔴 要修正"
+
+        with st.expander(f"{badge} | {num}) [{r['category']}] {orig[:60]}...", expanded=(r["status"] == "要修正")):
+            st.markdown(f"**元の記載（`*`は斜体）：**\n> {orig}")
+            if r["issues"]:
+                st.markdown("**指摘事項：**")
+                for issue in r["issues"]:
+                    st.markdown(f"- {issue}")
+                st.markdown(f"**修正案：**\n> {r['corrected_text']}")
