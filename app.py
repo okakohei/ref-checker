@@ -1,9 +1,10 @@
 import streamlit as st
-from docx_parser import parse_docx, check_citation_consistency, create_annotated_docx
+from docx_parser import parse_docx, check_numbering, create_annotated_docx
 from checker import check_references_batch
 
 MAX_REFERENCES = 100  # チェック可能な最大文献数
-CHUNK_SIZE = 15       # 1回のAI送信あたりの分割件数（精度・安定性確保のため）
+CHUNK_SIZE = 15       # 1回のAI送信あたりの分割件数
+MAX_FILE_SIZE_MB = 1  # アップロード上限（MB）
 
 st.set_page_config(page_title="引用文献チェッカー（医療安全管理学系）", layout="wide")
 
@@ -22,7 +23,8 @@ if app_password:
         st.stop()
 
 st.title("修士論文・研究計画書 引用文献チェッカー")
-st.caption(f"対象：医療安全管理学系 記載要領準拠（1回あたり最大{MAX_REFERENCES}件までチェック可能）")
+st.caption(f"対象：医療安全管理学系 記載要領準拠（文献リスト専用・最大{MAX_REFERENCES}件・{MAX_FILE_SIZE_MB}MBまで）")
+st.info("論文全体ではなく、**「引用文献リスト」の部分だけを抜き出したWordファイル（.docx）**をアップロードしてください（斜体などの書式を保つため、テキストではなくWord形式のまま保存してください）。")
 
 # サーバー側（Secrets）のAPIキーを取得
 default_api_key = st.secrets.get("GEMINI_API_KEY", "")
@@ -47,19 +49,25 @@ with st.sidebar:
         help="Google AI Studioで利用可能なモデル名を指定します。",
     )
 
-uploaded_file = st.file_uploader("Wordファイル（.docx）をアップロードしてください", type=["docx"])
+uploaded_file = st.file_uploader(
+    f"文献リストのWordファイル（.docx / 上限 {MAX_FILE_SIZE_MB}MB）をアップロードしてください",
+    type=["docx"],
+)
 
 if uploaded_file is not None:
+    # プログラム側での1MB上限チェック
+    if uploaded_file.size > MAX_FILE_SIZE_MB * 1024 * 1024:
+        st.error(f"ファイルサイズが上限（{MAX_FILE_SIZE_MB}MB）を超えています。論文全体ではなく、文献リストの部分だけを別ファイルに保存してアップロードしてください。")
+        st.stop()
+
     file_bytes = uploaded_file.read()
     parsed = parse_docx(file_bytes)
+    all_refs = parsed["references"]
 
-    if not parsed["ref_section_found"]:
-        st.error("「文献」「引用文献」「参考文献」の見出しがDOCX内に見つかりませんでした。見出し行を確認してください。")
-    elif not parsed["references"]:
-        st.warning("文献見出しは見つかりましたが、番号付き（1) など）の文献項目が抽出できませんでした。")
+    if not all_refs:
+        st.warning("番号付き（1) など）の文献項目が抽出できませんでした。番号の書式を確認してください。")
     else:
-        all_refs = parsed["references"]
-        st.success(f"文献リストを **{len(all_refs)}件** 抽出しました（本文中の上付き引用検出数: {len(parsed['body_citations'])}箇所）。")
+        st.success(f"文献リストを **{len(all_refs)}件** 抽出しました。")
 
         # 最大100件の上限チェック
         if len(all_refs) > MAX_REFERENCES:
@@ -71,13 +79,13 @@ if uploaded_file is not None:
         else:
             target_refs = all_refs
 
-        # 1. 本文と文献リストの突合チェック（全件対象）
-        st.subheader("1. 本文中の引用と文献リストの整合性チェック")
-        consistency_warnings = check_citation_consistency(parsed["body_citations"], all_refs)
-        if not consistency_warnings:
-            st.info("本文中の上付き引用番号と文献リストの連番・引用順に問題は検出されませんでした。")
+        # 1. 連番チェック
+        st.subheader("1. 文献番号の連番チェック")
+        numbering_warnings = check_numbering(all_refs)
+        if not numbering_warnings:
+            st.info("文献番号は1から正しく連番になっています。")
         else:
-            for w in consistency_warnings:
+            for w in numbering_warnings:
                 st.warning(w)
 
         # 2. AIによる記載要領チェック（最大100件対象）
