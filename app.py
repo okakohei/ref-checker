@@ -1,3 +1,4 @@
+import time
 import streamlit as st
 from docx_parser import parse_docx, check_numbering, create_annotated_docx
 from checker import check_references_batch
@@ -5,6 +6,7 @@ from checker import check_references_batch
 MAX_REFERENCES = 100  # チェック可能な最大文献数
 CHUNK_SIZE = 15       # 1回のAI送信あたりの分割件数
 MAX_FILE_SIZE_MB = 1  # アップロード上限（MB）
+MAX_RETRIES = 3       # 混雑エラー時の自動リトライ回数
 
 st.set_page_config(page_title="引用文献チェッカー（医療安全管理学系）", layout="wide")
 
@@ -24,7 +26,7 @@ if app_password:
 
 st.title("修士論文・研究計画書 引用文献チェッカー")
 st.caption(f"対象：医療安全管理学系 記載要領準拠（文献リスト専用・最大{MAX_REFERENCES}件・{MAX_FILE_SIZE_MB}MBまで）")
-st.info("論文全体ではなく、**「引用文献リスト」の部分だけを抜き出したWordファイル（.docx）**をアップロードしてください（斜体などの書式を保つため、テキストではなくWord形式のまま保存してください）。")
+st.info("論文全体ではなく、「引用文献リスト」の部分だけを抜き出したWordファイル（.docx）をアップロードしてください（斜体などの書式を保つため、テキストではなくWord形式のまま保存してください）。")
 
 # サーバー側（Secrets）のAPIキーを取得
 default_api_key = st.secrets.get("GEMINI_API_KEY", "")
@@ -55,7 +57,6 @@ uploaded_file = st.file_uploader(
 )
 
 if uploaded_file is not None:
-    # プログラム側での1MB上限チェック
     if uploaded_file.size > MAX_FILE_SIZE_MB * 1024 * 1024:
         st.error(f"ファイルサイズが上限（{MAX_FILE_SIZE_MB}MB）を超えています。論文全体ではなく、文献リストの部分だけを別ファイルに保存してアップロードしてください。")
         st.stop()
@@ -69,7 +70,6 @@ if uploaded_file is not None:
     else:
         st.success(f"文献リストを **{len(all_refs)}件** 抽出しました。")
 
-        # 最大100件の上限チェック
         if len(all_refs) > MAX_REFERENCES:
             st.warning(
                 f"抽出された文献が {len(all_refs)}件 あります。"
@@ -99,13 +99,32 @@ if uploaded_file is not None:
             for idx, chunk in enumerate(chunks):
                 processed = min((idx + 1) * CHUNK_SIZE, len(target_refs))
                 status_text.text(f"チェック中... ({processed} / {len(target_refs)} 件)")
-                try:
-                    res = check_references_batch(api_key, chunk, model_name=model_name)
-                    all_results.extend(res)
-                except Exception as e:
-                    st.error(f"バッチ {idx + 1} の処理中にエラーが発生しました: {e}")
+
+                success = False
+                last_err = None
+                for attempt in range(1, MAX_RETRIES + 1):
+                    try:
+                        res = check_references_batch(api_key, chunk, model_name=model_name)
+                        all_results.extend(res)
+                        success = True
+                        break
+                    except Exception as e:
+                        last_err = e
+                        err_str = str(e)
+                        if ("503" in err_str or "429" in err_str or "UNAVAILABLE" in err_str) and attempt < MAX_RETRIES:
+                            wait_sec = 5 * attempt
+                            status_text.text(f"サーバー混雑のため {wait_sec}秒後に再試行します... ({attempt}/{MAX_RETRIES})")
+                            time.sleep(wait_sec)
+                        else:
+                            break
+
+                if not success:
+                    st.error(f"バッチ {idx + 1} の処理中にエラーが発生しました: {last_err}")
                     break
+
                 progress_bar.progress((idx + 1) / len(chunks))
+                if idx + 1 < len(chunks):
+                    time.sleep(1)  # 連続リクエストによる混雑回避
 
             status_text.text("チェック完了！")
             st.session_state["check_results"] = all_results
